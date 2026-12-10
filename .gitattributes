@@ -1,0 +1,10 @@
+# Normalize line endings.
+* text=auto eol=lf
+
+# Only the addon is included when installing from the Asset Library or a GitHub archive.
+/.github export-ignore
+/.gitattributes export-ignore
+/.gitignore export-ignore
+/example export-ignore
+/tests export-ignore
+/project.godot export-ignore

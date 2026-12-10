@@ -1,0 +1,23 @@
+; Development project for the Xpo Feedback addon: the example scene and the tests.
+; Only addons/xpo_feedback is part of the addon.
+
+config_version=5
+
+[application]
+
+config/name="Xpo Feedback (development)"
+config/version="0.1.0"
+run/main_scene="res://example/example.tscn"
+config/features=PackedStringArray("4.5")
+
+[autoload]
+
+XpoFeedback="*res://addons/xpo_feedback/feedback_client.gd"
+
+[debug]
+
+settings/gdscript/always_track_call_stacks=true
+
+[editor_plugins]
+
+enabled=PackedStringArray("res://addons/xpo_feedback/plugin.cfg")
