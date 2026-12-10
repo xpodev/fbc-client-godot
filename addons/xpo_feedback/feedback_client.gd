@@ -13,11 +13,14 @@ extends Node
 ## [/codeblock]
 ## Telemetry ([method report_error], [method track]) never interrupts the game: failures
 ## are logged as warnings and otherwise ignored.
+## [br][br]
+## Feedback, support requests and errors can carry files (a screenshot, a save, a log) in the
+## [code]attachments[/code] option, when the key has the [code]attachments[/code] capability.
 
 ## Emitted when [method configure] succeeds.
 signal configured
 
-const VERSION := "0.1.0"
+const VERSION := "0.2.0"
 const SDK := "xpo-feedback-godot/" + VERSION
 
 ## Prefix of the client's own log messages; they are never reported back.
@@ -42,6 +45,7 @@ const DEFAULTS := {
 	"environment": "",
 	"context": {},
 	"timeout": 10.0,
+	"upload_timeout": 120.0,
 	"retries": 2,
 	"max_breadcrumbs": 50,
 	"batch_size": 20,
@@ -59,6 +63,17 @@ const LEVELS := ["fatal", "error", "warning", "info"]
 const MAX_QUEUED_EVENTS := 10000
 const MAX_BATCH := 100
 const ANONYMOUS_ID_FILE := "user://xpo_feedback.cfg"
+
+## What a file can be attached to; for "errors" use the event id [method report_error] returned.
+const ATTACHMENT_TARGETS := ["feedback", "support", "errors"]
+
+const _CONTENT_TYPES := {
+	"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "webp": "image/webp",
+	"gif": "image/gif", "txt": "text/plain", "log": "text/plain", "csv": "text/csv",
+	"json": "application/json", "xml": "application/xml", "zip": "application/zip",
+	"gz": "application/gzip", "pdf": "application/pdf", "tres": "text/plain", "cfg": "text/plain",
+	"wav": "audio/wav", "ogg": "audio/ogg", "mp4": "video/mp4",
+}
 
 ## Frames from files under this folder (the addon itself) are left out of stack traces.
 const ADDON_DIR := "/addons/xpo_feedback/"
@@ -246,13 +261,19 @@ func get_key_info() -> XpoFeedbackResult:
 # ------------------------------------------------------------------ feedback & support
 
 ## Send feedback. Options: [code]rating[/code] (1–5), [code]category[/code], [code]user[/code],
-## [code]context[/code], [code]metadata[/code]. On success [code]result.id[/code] is the ticket id.
+## [code]context[/code], [code]metadata[/code], [code]attachments[/code] (see
+## [method upload_attachment]). On success [code]result.id[/code] is the ticket id, and
+## [code]result.attachments[/code] / [code]result.failed_attachments[/code] say what happened
+## to each file: a file that fails doesn't make the result fail, since the feedback was sent.
 func send_feedback(message: String, options := {}) -> XpoFeedbackResult:
 	if message.strip_edges().is_empty():
 		return _invalid("the feedback message is empty")
 	var rating: Variant = options.get("rating")
 	if rating != null and (int(rating) < 1 or int(rating) > 5):
 		return _invalid("rating must be between 1 and 5")
+	var files_error := _check_attachments(options.get("attachments", []))
+	if not files_error.is_empty():
+		return _invalid(files_error)
 	var body := {
 		"message": message,
 		"category": _non_empty(options.get("category")),
@@ -261,17 +282,21 @@ func send_feedback(message: String, options := {}) -> XpoFeedbackResult:
 		"context": _merge_context(options.get("context")),
 		"metadata": options.get("metadata", {}),
 	}
-	return await _request("POST", "/feedback", body)
+	var result := await _request("POST", "/feedback", body)
+	return await _upload_all("feedback", result, options.get("attachments", []))
 
 
 ## Open a support request. Options: [code]user[/code] (how to reach the player),
-## [code]category[/code], [code]context[/code], [code]metadata[/code].
-## On success [code]result.id[/code] is the ticket id.
+## [code]category[/code], [code]context[/code], [code]metadata[/code], [code]attachments[/code]
+## (as in [method send_feedback]). On success [code]result.id[/code] is the ticket id.
 func request_support(subject: String, message: String, options := {}) -> XpoFeedbackResult:
 	if subject.strip_edges().is_empty():
 		return _invalid("the subject is empty")
 	if message.strip_edges().is_empty():
 		return _invalid("the message is empty")
+	var files_error := _check_attachments(options.get("attachments", []))
+	if not files_error.is_empty():
+		return _invalid(files_error)
 	var body := {
 		"subject": subject,
 		"message": message,
@@ -280,7 +305,121 @@ func request_support(subject: String, message: String, options := {}) -> XpoFeed
 		"context": _merge_context(options.get("context")),
 		"metadata": options.get("metadata", {}),
 	}
-	return await _request("POST", "/support", body)
+	var result := await _request("POST", "/support", body)
+	return await _upload_all("support", result, options.get("attachments", []))
+
+
+# ------------------------------------------------------------------ attachments
+
+## Attach a file to feedback, a support request or an error report this key sent, using the
+## id it returned. [param target] is "feedback", "support" or "errors". The key needs the
+## [code]attachments[/code] capability. A file is a dictionary, one of:
+## [codeblock]
+## {"path": "user://save1.dat"}                          # read from disk
+## {"filename": "replay.bin", "data": PackedByteArray}   # bytes
+## {"filename": "notes.txt", "text": "..."}              # text, sent as UTF-8
+## {"filename": "screenshot.png", "image": Image}        # encoded as PNG
+## [/codeblock]
+## [code]filename[/code] is optional with [code]path[/code]; [code]content_type[/code] is
+## always optional (guessed from the file name). On success [code]result.id[/code] is the
+## attachment id and [code]result.data[/code] has its [code]filename[/code],
+## [code]content_type[/code], [code]size[/code] and [code]sha256[/code].
+func upload_attachment(target: String, item_id: String, file: Dictionary) -> XpoFeedbackResult:
+	if not target in ATTACHMENT_TARGETS:
+		return _invalid("target must be \"feedback\", \"support\" or \"errors\"")
+	if item_id.is_empty():
+		return _invalid("the item id is empty")
+	var prepared := _prepare_attachment(file)
+	if prepared.has("error"):
+		return _invalid(prepared["error"])
+	var path := "/%s/%s/attachments?filename=%s" % [target, item_id.uri_encode(), str(prepared["filename"]).uri_encode()]
+	return await _send({
+		"method": "POST",
+		"url": base_url + "/v1" + path,
+		"headers": PackedStringArray([
+			"Authorization: Bearer " + _key,
+			"Content-Type: " + str(prepared["content_type"]),
+			"Accept: application/json",
+		]),
+		"body": "",
+		"raw_body": prepared["data"],
+		"timeout": float(_options.get("upload_timeout", 120.0)),
+	})
+
+
+## Guesses a media type from a file name, e.g. "image/png" for "shot.png".
+static func content_type_for(filename: String) -> String:
+	return _CONTENT_TYPES.get(filename.get_extension().to_lower(), "application/octet-stream")
+
+
+# Upload each file to the item [param result] created, one at a time (the server counts files
+# per item and rate-limits uploads). Failures are recorded on the result; they don't fail it.
+func _upload_all(target: String, result: XpoFeedbackResult, files: Variant) -> XpoFeedbackResult:
+	if not result.ok or not (files is Array) or files.is_empty() or result.id.is_empty():
+		return result
+	for file in files:
+		var file_name := _attachment_name(file)
+		var uploaded := await upload_attachment(target, result.id, file)
+		if uploaded.ok:
+			result.attachments.append(uploaded.data if uploaded.data is Dictionary else {"id": uploaded.id})
+		else:
+			result.failed_attachments.append({
+				"filename": file_name, "error": uploaded.error, "status": uploaded.status,
+				"network_error": uploaded.network_error,
+			})
+	return result
+
+
+static func _check_attachments(files: Variant) -> String:
+	if not (files is Array):
+		return "attachments must be an Array of dictionaries"
+	for file in files:
+		if not (file is Dictionary) or not (file.has("path") or file.has("data") or file.has("text") or file.has("image")):
+			return "each attachment needs \"path\", \"data\", \"text\" or \"image\""
+	return ""
+
+
+static func _attachment_name(file: Variant) -> String:
+	if not (file is Dictionary):
+		return ""
+	var file_name := str(file.get("filename", ""))
+	if file_name.is_empty() and file.has("path"):
+		file_name = str(file["path"]).get_file()
+	return file_name
+
+
+# Returns {"filename", "content_type", "data": PackedByteArray}, or {"error"}.
+static func _prepare_attachment(file: Dictionary) -> Dictionary:
+	var file_name := _attachment_name(file)
+	if file_name.strip_edges().is_empty():
+		return {"error": "an attachment needs a \"filename\""}
+	var data := PackedByteArray()
+	var guessed := content_type_for(file_name)
+	var content_type := str(file.get("content_type", ""))
+	if file.has("path"):
+		if not FileAccess.file_exists(str(file["path"])):
+			return {"error": "could not read %s: file not found" % file["path"]}
+		data = FileAccess.get_file_as_bytes(str(file["path"]))
+		if data.is_empty() and FileAccess.get_open_error() != OK:
+			return {"error": "could not read %s (%s)" % [file["path"], error_string(FileAccess.get_open_error())]}
+	elif file.has("data"):
+		if not (file["data"] is PackedByteArray):
+			return {"error": "\"data\" must be a PackedByteArray"}
+		data = file["data"]
+	elif file.has("text"):
+		data = str(file["text"]).to_utf8_buffer()
+		if guessed == "application/octet-stream":
+			guessed = "text/plain"
+		if guessed.begins_with("text/"):
+			guessed += "; charset=utf-8"
+	elif file.has("image"):
+		if not (file["image"] is Image) or file["image"].is_empty():
+			return {"error": "\"image\" must be a non-empty Image"}
+		data = file["image"].save_png_to_buffer()
+		guessed = "image/png"
+	if content_type.is_empty():
+		content_type = guessed
+	return {"filename": file_name, "content_type": content_type, "data": data}
 
 
 # ------------------------------------------------------------------ errors
@@ -307,14 +446,24 @@ func add_breadcrumb(message: String, category := "", level := "", data := {}) ->
 ## Report an error. The current GDScript call stack is attached unless you pass
 ## [code]stacktrace[/code]. Options: [code]type[/code], [code]stacktrace[/code],
 ## [code]level[/code] ("fatal", "error", "warning", "info"), [code]fingerprint[/code],
-## [code]user[/code], [code]context[/code], [code]metadata[/code].
+## [code]user[/code], [code]context[/code], [code]metadata[/code], [code]attachments[/code]
+## (as in [method send_feedback]; a file that fails is only logged).
 ## Never fails loudly: on failure it logs a warning and the result is not ok.
 func report_error(message: String, options := {}) -> XpoFeedbackResult:
 	var stack: Variant = options.get("stacktrace")
 	if stack == null:
 		stack = format_backtraces(Engine.capture_script_backtraces(false))
-	return await _send_error(_error_payload(
+	var result := await _send_error(_error_payload(
 		options.get("type"), message, stack, options.get("level", "error"), options, _snapshot_breadcrumbs(), _now_iso()))
+	var files: Variant = options.get("attachments", [])
+	var files_error := _check_attachments(files)
+	if not files_error.is_empty():
+		push_warning("%s could not attach files to an error report: %s" % [LOG_PREFIX, files_error])
+		return result
+	await _upload_all("errors", result, files)
+	for failed in result.failed_attachments:
+		push_warning("%s could not attach %s to an error report: %s" % [LOG_PREFIX, failed["filename"], failed["error"]])
+	return result
 
 
 ## Report a notable condition that isn't an error, without a stack trace.
@@ -523,10 +672,7 @@ func _pump(now_msec: int) -> void:
 # ------------------------------------------------------------------ transport
 
 func _request(method: String, path: String, body: Variant) -> XpoFeedbackResult:
-	if not _configured:
-		return XpoFeedbackResult.failure(
-			"not configured: set the key and URL in Project Settings › Xpo Feedback, or call configure()")
-	var request := {
+	return await _send({
 		"method": method,
 		"url": base_url + "/v1" + path,
 		"headers": PackedStringArray([
@@ -536,7 +682,13 @@ func _request(method: String, path: String, body: Variant) -> XpoFeedbackResult:
 		]),
 		"body": "" if body == null else JSON.stringify(_drop_nulls(body)),
 		"timeout": float(_options.get("timeout", 10.0)),
-	}
+	})
+
+
+func _send(request: Dictionary) -> XpoFeedbackResult:
+	if not _configured:
+		return XpoFeedbackResult.failure(
+			"not configured: set the key and URL in Project Settings › Xpo Feedback, or call configure()")
 	var retries := maxi(0, int(_options.get("retries", 2)))
 	var attempt := 0
 	while true:
