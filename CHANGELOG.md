@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.0
+
+- Attachments: `send_feedback`, `request_support` and `report_error` take an
+  `attachments` option (files from `user://` or `res://`, bytes, text, or an `Image`
+  sent as PNG), uploaded once the item is sent. The result's `attachments` and
+  `failed_attachments` say what happened to each file. New
+  `upload_attachment(target, item_id, file)` to attach a file to an item already sent.
+  Needs a key with the `attachments` capability.
+- Transports receive `raw_body` (a `PackedByteArray`) for uploads.
+- New `upload_timeout` option (default 2 minutes).
+
 ## 0.1.0
 
 First release.

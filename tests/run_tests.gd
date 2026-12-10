@@ -35,6 +35,12 @@ func _ready() -> void:
 		test_close_flushes,
 		test_throttle,
 		test_describe_error,
+		test_upload_attachment,
+		test_attachment_kinds,
+		test_feedback_with_attachments,
+		test_support_with_attachments,
+		test_error_with_attachments,
+		test_bad_attachments_refused_before_sending,
 	]
 	for t in tests:
 		_current = t.get_method()
@@ -468,6 +474,135 @@ func test_describe_error() -> void:
 	eq(XpoFeedbackClient.describe_error("<html>Bad gateway</html>"), "<html>Bad gateway</html>", "not JSON")
 
 
+# ------------------------------------------------------------------ attachments
+
+const STORED := "{\"id\": \"att-1\", \"filename\": \"run.replay\", \"content_type\": \"application/octet-stream\", \"size\": 3, \"sha256\": \"00\"}"
+
+
+func test_upload_attachment() -> void:
+	var made := make_client({"upload_timeout": 60.0})
+	var client: XpoFeedbackClient = made[0]
+	var fake = made[1]
+	fake.responses = [{"status": 201, "body": STORED}]
+	var bytes := PackedByteArray([0, 1, 2])
+	var result := await client.upload_attachment("feedback", "item-1", {"filename": "run 42.replay", "data": bytes})
+	check(result.ok, "ok: %s" % result)
+	eq(result.id, "att-1", "attachment id")
+	eq(result.data["size"], 3, "size")
+	var request: Dictionary = fake.requests[0]
+	eq(request["method"], "POST", "method")
+	eq(request["url"], "https://feedback.test/v1/feedback/item-1/attachments?filename=run%2042.replay", "url")
+	eq(request["raw_body"], bytes, "raw body")
+	check("Content-Type: application/octet-stream" in request["headers"], "content type")
+	check("Authorization: Bearer test-key" in request["headers"], "bearer header")
+	eq(request["timeout"], 60.0, "upload timeout")
+	fake.responses = [{"status": 409, "body": "{\"detail\": \"An item can have at most 5 attachments\"}"}]
+	var full := await client.upload_attachment("errors", "ev-1", {"filename": "a.log", "text": "x"})
+	check(not full.ok and full.status == 409, "409 reported")
+	var bad := await client.upload_attachment("tickets", "x", {"filename": "a", "text": "x"})
+	check(not bad.ok and bad.error.contains("target"), "unknown target refused")
+	eq(fake.requests.size(), 2, "nothing sent for a bad target")
+	await dispose(client)
+
+
+func test_attachment_kinds() -> void:
+	var made := make_client()
+	var client: XpoFeedbackClient = made[0]
+	var fake = made[1]
+	await client.upload_attachment("support", "t", {"filename": "notes.txt", "text": "שלום"})
+	check("Content-Type: text/plain; charset=utf-8" in fake.requests[0]["headers"], "text content type")
+	eq(fake.requests[0]["raw_body"], "שלום".to_utf8_buffer(), "text as UTF-8")
+	await client.upload_attachment("support", "t", {"filename": "state.json", "text": "{}"})
+	check("Content-Type: application/json" in fake.requests[1]["headers"], "json keeps its type")
+	var image := Image.create(2, 2, false, Image.FORMAT_RGB8)
+	image.fill(Color.RED)
+	await client.upload_attachment("feedback", "f", {"filename": "screenshot.png", "image": image})
+	check("Content-Type: image/png" in fake.requests[2]["headers"], "image content type")
+	var png: PackedByteArray = fake.requests[2]["raw_body"]
+	eq(png.slice(1, 4).get_string_from_ascii(), "PNG", "image encoded as PNG")
+	var path := "user://xpo_test_save.dat"
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	f.store_buffer(PackedByteArray([7, 8]))
+	f.close()
+	await client.upload_attachment("feedback", "f", {"path": path})
+	check(fake.requests[3]["url"].ends_with("?filename=xpo_test_save.dat"), "file name from the path")
+	eq(fake.requests[3]["raw_body"], PackedByteArray([7, 8]), "file bytes")
+	DirAccess.remove_absolute(path)
+	await client.upload_attachment("feedback", "f", {"filename": "custom.bin", "content_type": "application/x-test", "data": PackedByteArray([1])})
+	check("Content-Type: application/x-test" in fake.requests[4]["headers"], "explicit content type")
+	var missing := await client.upload_attachment("feedback", "f", {"path": "user://does-not-exist.sav"})
+	check(not missing.ok and missing.error.contains("not found"), "missing file reported")
+	eq(fake.requests.size(), 5, "nothing sent for a missing file")
+	eq(XpoFeedbackClient.content_type_for("Shot.JPG"), "image/jpeg", "type guess ignores case")
+	await dispose(client)
+
+
+func test_feedback_with_attachments() -> void:
+	var made := make_client()
+	var client: XpoFeedbackClient = made[0]
+	var fake = made[1]
+	fake.responses = [
+		{"status": 201, "body": "{\"id\": \"fb-1\"}"},
+		{"status": 201, "body": STORED},
+		{"status": 403, "body": "{\"detail\": \"This key does not have the 'attachments' capability\"}"},
+	]
+	var result := await client.send_feedback("Crashed", {"attachments": [
+		{"filename": "run.replay", "data": PackedByteArray([1, 2, 3])},
+		{"filename": "b.log", "text": "x"},
+	]})
+	check(result.ok, "feedback still ok")
+	eq(result.id, "fb-1", "ticket id")
+	eq(result.attachments.size(), 1, "one stored")
+	eq(result.attachments[0]["filename"], "run.replay", "stored file")
+	eq(result.failed_attachments.size(), 1, "one failed")
+	eq(result.failed_attachments[0]["filename"], "b.log", "failed file")
+	eq(result.failed_attachments[0]["status"], 403, "failed status")
+	eq(fake.requests[1]["url"], "https://feedback.test/v1/feedback/fb-1/attachments?filename=run.replay", "first upload")
+	eq(fake.requests[2]["url"], "https://feedback.test/v1/feedback/fb-1/attachments?filename=b.log", "second upload")
+	# The feedback fails: no uploads.
+	fake.responses = [{"status": 422, "body": "{\"detail\": \"bad\"}"}]
+	var failed := await client.send_feedback("x", {"attachments": [{"filename": "a", "text": "a"}]})
+	check(not failed.ok, "feedback failed")
+	eq(fake.requests.size(), 4, "no upload after a failed send")
+	await dispose(client)
+
+
+func test_support_with_attachments() -> void:
+	var made := make_client()
+	var client: XpoFeedbackClient = made[0]
+	var fake = made[1]
+	fake.responses = [{"status": 201, "body": "{\"id\": \"t-9\"}"}, {"status": 201, "body": STORED}]
+	var result := await client.request_support("Lost save", "Help", {"attachments": [{"filename": "save.dat", "data": PackedByteArray([9])}]})
+	check(result.ok and result.failed_attachments.is_empty(), "ok")
+	eq(fake.requests[1]["url"], "https://feedback.test/v1/support/t-9/attachments?filename=save.dat", "upload url")
+	await dispose(client)
+
+
+func test_error_with_attachments() -> void:
+	var made := make_client({"retries": 0})
+	var client: XpoFeedbackClient = made[0]
+	var fake = made[1]
+	fake.responses = [{"status": 201, "body": "{\"id\": \"ev-7\", \"group_id\": \"g\"}"}, {"status": 413, "body": "{\"detail\": \"too big\"}"}]
+	var result := await client.report_error("Boom", {"attachments": [{"filename": "game.log", "text": "log"}]})
+	check(result.ok, "error still ok")
+	eq(result.id, "ev-7", "event id")
+	eq(fake.requests[1]["url"], "https://feedback.test/v1/errors/ev-7/attachments?filename=game.log", "upload url")
+	eq(result.failed_attachments.size(), 1, "failure recorded")
+	await dispose(client)
+
+
+func test_bad_attachments_refused_before_sending() -> void:
+	var made := make_client()
+	var client: XpoFeedbackClient = made[0]
+	var fake = made[1]
+	var r1 := await client.send_feedback("x", {"attachments": ["user://save.dat"]})
+	check(not r1.ok and r1.error.contains("attachment"), "string refused")
+	var r2 := await client.request_support("s", "m", {"attachments": [{"filename": "a"}]})
+	check(not r2.ok, "dictionary without content refused")
+	eq(fake.requests.size(), 0, "nothing sent")
+	await dispose(client)
+
+
 # ------------------------------------------------------------------ live
 
 func test_live_server(url: String, key: String) -> void:
@@ -477,7 +612,7 @@ func test_live_server(url: String, key: String) -> void:
 	var info := await client.get_key_info()
 	check(info.ok, "key info: %s" % info)
 	if info.ok:
-		for cap in ["feedback", "support", "errors", "analytics"]:
+		for cap in ["feedback", "support", "errors", "analytics", "attachments"]:
 			check(cap in info.data.capabilities, "key has %s (create it with every capability)" % cap)
 	var fb := await client.send_feedback("בדיקה חיה מגודו ✓", {"rating": 5, "category": "test"})
 	check(fb.ok and fb.id.length() == 36, "feedback: %s" % fb)
@@ -485,6 +620,9 @@ func test_live_server(url: String, key: String) -> void:
 	check(sp.ok, "support: %s" % sp)
 	var er := await client.report_error("Live test error", {"type": "LiveTestError"})
 	check(er.ok and er.data.has("group_id"), "error: %s" % er)
+	var with_file := await client.send_feedback("With a file", {"attachments": [{"filename": "notes.txt", "text": "שלום"}]})
+	check(with_file.ok and with_file.attachments.size() == 1 and with_file.failed_attachments.is_empty(),
+		"attachment: %s %s" % [with_file, with_file.failed_attachments])
 	client.track("live_test", {"godot": Engine.get_version_info()["string"]})
 	await client.flush()
 	eq(client.queued_events(), 0, "events sent")

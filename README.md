@@ -23,6 +23,7 @@ from Godot games to the Xpo Feedback Center.
 - [Configuration](#configuration)
 - [Feedback and support requests](#feedback-and-support-requests)
 - [Errors](#errors)
+- [Attachments](#attachments)
 - [Analytics](#analytics)
 - [Results and failures](#results-and-failures)
 - [Platforms and threads](#platforms-and-threads)
@@ -35,7 +36,7 @@ from Godot games to the Xpo Feedback Center.
 ## Installation
 
 1. Download a release, for example
-   [v0.1.0](https://github.com/xpodev/fbc-client-godot/archive/refs/tags/v0.1.0.zip), and
+   [v0.2.0](https://github.com/xpodev/fbc-client-godot/archive/refs/tags/v0.2.0.zip), and
    copy its `addons/xpo_feedback` folder into your project's `addons/` folder.
 2. Open **Project › Project Settings › Plugins** and enable **Xpo Feedback**.
 
@@ -177,6 +178,7 @@ Xpo Feedback**, which the autoload reads at startup.
 | `environment` ⚙ | `editor` / `development` / `production` | Running from the editor, a debug export, or a release export |
 | `context` | | Extra context sent with every report |
 | `timeout` | 10 s | Per HTTP attempt |
+| `upload_timeout` | 120 s | Per attachment upload attempt |
 | `retries` | 2 | Extra attempts on network errors, HTTP 429 and 5xx (0.5 s, 1 s, … up to 4 s) |
 | `max_breadcrumbs` | 50 | Kept for the next error report (max 200) |
 | `batch_size` ⚙ / `flush_interval` ⚙ | 20 / 10 s | Analytics are sent when either is reached |
@@ -225,7 +227,8 @@ await XpoFeedback.request_support("Purchase not received", "I bought 500 gems bu
 })
 ```
 
-They appear in the dashboard's **Feedback** and **Support** inboxes.
+They appear in the dashboard's **Feedback** and **Support** inboxes. To send a
+screenshot, save file or log with them, see [Attachments](#attachments).
 
 ## Errors
 
@@ -272,6 +275,75 @@ XpoFeedback.add_breadcrumb("Bought item sword_02", "shop")
 **C# projects.** Unhandled C# exceptions reach Godot's log as errors, so
 `capture_engine_errors` reports them, with the C# stack trace when Godot provides one.
 
+## Attachments
+
+Feedback, support requests and error reports can carry files: a screenshot, a save file,
+a log, a replay. **The key needs the `attachments` capability**, which is off unless
+someone turns it on when creating the key in the dashboard. Without it every upload fails
+with 403.
+
+Pass `attachments` and the client uploads each file after the item is sent:
+
+```gdscript
+# Take the screenshot before showing the form, so it shows the game, not the form.
+var screenshot := get_viewport().get_texture().get_image()
+
+var result := await XpoFeedback.send_feedback(message_edit.text, {
+    "attachments": [
+        {"filename": "screenshot.png", "image": screenshot},
+        {"path": "user://save1.dat"},
+        {"filename": "settings.json", "text": JSON.stringify(settings)},
+    ],
+})
+if result.ok and not result.failed_attachments.is_empty():
+    status_label.text = "Sent, but some files couldn't be attached."
+```
+
+Each file is a dictionary with one of:
+
+| Key | |
+|---|---|
+| `path` | A file to read, e.g. `user://save1.dat`; its name is the file name unless you give `filename` |
+| `data` | A `PackedByteArray` |
+| `text` | A `String`, sent as UTF-8 |
+| `image` | An `Image`, sent as PNG |
+
+`filename` is required except with `path`. `content_type` is optional: it is guessed from
+the file name (`.png`, `.jpg`, `.txt`, `.log`, `.json`, `.zip` and others).
+
+The item is sent first. If it fails, the result fails and no files are sent. Once it is
+stored, the files are uploaded one at a time. A file that fails doesn't make the result
+fail, because the item itself was sent: `result.attachments` lists the files stored
+(`id`, `filename`, `content_type`, `size`, `sha256`) and `result.failed_attachments` the
+ones that weren't (`filename`, `error`, `status`, `network_error`). `report_error` takes
+`attachments` too, and logs a file that fails as a warning:
+
+```gdscript
+XpoFeedback.report_error("Save file failed to load", {
+    "attachments": [{"path": "user://save1.dat"}, {"path": "user://logs/godot.log"}],
+})
+```
+
+To attach a file later, send the item without `attachments` and upload to the id it
+returned:
+
+```gdscript
+var sent := await XpoFeedback.send_feedback("Crashed after the boss fight")
+if sent.ok:
+    var uploaded := await XpoFeedback.upload_attachment("feedback", sent.id,
+        {"filename": "run-42.replay", "data": replay_bytes})
+```
+
+`upload_attachment(target, item_id, file)` takes `"feedback"`, `"support"` or `"errors"`
+(with the event id `report_error` returned). Its result's `id` is the attachment's id. Only
+the key that sent an item can attach files to it. A dictionary with none of the keys
+above, or a file that can't be read, fails the call with status 0 before anything is sent.
+
+The server limits each file to 25 MB, each item to 5 files, and uploads to the first day
+after the item was sent (default settings; see [Limits](#limits)). Each upload attempt may
+take `upload_timeout` (2 minutes by default). A custom `transport` must send the request's
+`raw_body` (a `PackedByteArray`) when it has one.
+
 ## Analytics
 
 ```gdscript
@@ -312,14 +384,17 @@ GDScript has no exceptions, so every call that talks to the server returns an
 | `network_error` | The server couldn't be reached (offline, DNS, timeout), already retried |
 | `error` | Why it failed, for logs |
 | `data` | The parsed response |
+| `attachments` / `failed_attachments` | What happened to each file sent with the item (see [Attachments](#attachments)) |
 
 | Status | Meaning |
 |---|---|
 | 0, `network_error` | Offline, timeout, DNS failure (already retried) |
 | 0 | Invalid arguments (also logged with `push_error`), or the client isn't configured |
 | 401 | Missing, invalid or revoked key |
-| 403 | The key lacks the capability, or the web origin isn't allowed |
-| 413 | Request too large |
+| 403 | The key lacks the capability, the web origin isn't allowed, or an attachment came more than a day after its item |
+| 404 | Attaching to an item that doesn't exist or was sent with another key |
+| 409 | The item already has the most attachments allowed |
+| 413 | Request, or attached file, too large |
 | 422 | Invalid input; `error` names the field |
 | 429 | Rate limited (already retried) |
 | 5xx | Server problem (already retried) |
@@ -365,6 +440,10 @@ The server enforces these (HTTP 422 when exceeded).
 | Error message / stack trace | 10,000 / 200,000 characters (the client truncates) |
 | Breadcrumbs per report | 200 (the client keeps 50 by default) |
 | Events per batch / event name | 100 / 128 characters |
+| Attachment size | 25 MB per file (default server setting) |
+| Attachments per item | 5 (default server setting) |
+| Attaching after sending | Within a day (default server setting) |
+| Attachment uploads | 30 per minute per key, and per player's address for public keys (default server setting) |
 
 **Hebrew and other right-to-left text** is sent and stored correctly, and Godot's
 controls (the feedback form included) lay it out right to left. Your font needs Hebrew
@@ -378,10 +457,12 @@ use a theme font that covers Hebrew.
 | Member | |
 |---|---|
 | `configure(options)` / `is_configured()` | Set up the client |
-| `send_feedback(message, {rating, category, user, context, metadata})` | `XpoFeedbackResult` with the ticket id |
-| `request_support(subject, message, {user, category, context, metadata})` | `XpoFeedbackResult` with the ticket id |
+| `send_feedback(message, {rating, category, user, context, metadata, attachments})` | `XpoFeedbackResult` with the ticket id |
+| `request_support(subject, message, {user, category, context, metadata, attachments})` | `XpoFeedbackResult` with the ticket id |
+| `upload_attachment(target, item_id, file)` | `XpoFeedbackResult` with the attachment id |
+| `content_type_for(filename)` (static) | The media type guessed for a file name |
 | `get_key_info()` | `XpoFeedbackResult` whose `data` has `application`, `kind` and `capabilities` |
-| `report_error(message, {type, level, fingerprint, stacktrace, user, context, metadata})` | `XpoFeedbackResult` with the event id |
+| `report_error(message, {type, level, fingerprint, stacktrace, user, context, metadata, attachments})` | `XpoFeedbackResult` with the event id |
 | `report_message(message, level, options)` | Same, without a stack trace |
 | `add_breadcrumb(message, category, level, data)` | |
 | `track(event_name, properties, user_id)` | Queued |

@@ -4,7 +4,8 @@ extends RefCounted
 ##
 ## A transport has one method, [method send], which takes a request dictionary
 ## ([code]method[/code], [code]url[/code], [code]headers[/code], [code]body[/code],
-## [code]timeout[/code]) and returns, possibly after awaiting,
+## [code]timeout[/code], and [code]raw_body[/code], a [PackedByteArray] sent instead of
+## [code]body[/code] for attachment uploads) and returns, possibly after awaiting,
 ## [code]{"status": int, "body": String, "error": String}[/code], with status 0 when no
 ## response was received. Pass your own as the [code]transport[/code] option to test or proxy.
 
@@ -23,7 +24,12 @@ func send(request: Dictionary) -> Dictionary:
 	http.timeout = float(request.get("timeout", 10.0))
 	host.add_child(http)
 	var method := HTTPClient.METHOD_POST if request.get("method", "GET") == "POST" else HTTPClient.METHOD_GET
-	var err := http.request(request["url"], request.get("headers", PackedStringArray()), method, request.get("body", ""))
+	var headers: PackedStringArray = request.get("headers", PackedStringArray())
+	var err: Error
+	if request.get("raw_body") is PackedByteArray:
+		err = http.request_raw(request["url"], headers, method, request["raw_body"])
+	else:
+		err = http.request(request["url"], headers, method, request.get("body", ""))
 	if err != OK:
 		http.queue_free()
 		return {"status": 0, "body": "", "error": "could not start the request (%s)" % error_string(err)}

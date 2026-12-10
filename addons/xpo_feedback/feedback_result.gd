@@ -24,6 +24,16 @@ var network_error := false
 ## The parsed JSON response body, if any.
 var data: Variant = null
 
+## Files stored with the feedback or support request (or error) that was sent: one
+## dictionary per file, with [code]id[/code], [code]filename[/code], [code]content_type[/code],
+## [code]size[/code] and [code]sha256[/code].
+var attachments: Array[Dictionary] = []
+
+## Files that could not be attached: one dictionary per file, with [code]filename[/code],
+## [code]error[/code], [code]status[/code] and [code]network_error[/code]. The item itself was
+## sent, so these don't make [member ok] false.
+var failed_attachments: Array[Dictionary] = []
+
 
 static func success(response: Variant, http_status: int) -> XpoFeedbackResult:
 	var r := XpoFeedbackResult.new()
